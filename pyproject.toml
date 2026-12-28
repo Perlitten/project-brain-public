@@ -37,7 +37,7 @@ dependencies = [
     "pyyaml",
     "httpx",
     # Native MCPServer and middleware API; keep the reviewed SDK contract pinned.
-    "mcp==2.3.0",
+    "mcp==2.4.1",
     "pgvector",
     "cryptography>=50.0.2",
     "numpy>=2.5.5,<3",
