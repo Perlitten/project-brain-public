@@ -9,6 +9,7 @@ from sqlalchemy import text
 
 from brain.config.settings import settings
 from brain.database.session import async_engine
+from brain.llm.providers.base import EmbeddingProviderUnavailableError
 from brain.workers.runtime import check_job_lease
 
 
@@ -83,26 +84,36 @@ async def embed_chunks(provider, chunks: list[dict], semaphore, record_failure) 
     size = min(settings.INDEX_EMBEDDING_BATCH_SIZE, getattr(provider, "MAX_BATCH_SIZE", 64))
     for start in range(0, len(chunks), max(1, size)):
         batch = chunks[start:start + size]
+        singles_reported = False
         try:
             async with semaphore:
                 result = await provider.embed_batch([chunk["content"] for chunk in batch], input_type="passage")
             if len(result) != len(batch):
                 raise ValueError("Embedding batch cardinality mismatch")
+        except EmbeddingProviderUnavailableError as exc:
+            # No chunk can succeed: leave the rest without vectors, keep the text index.
+            record_failure("embedding_batch", exc, None)
+            return vectors
         except Exception as exc:
             record_failure("embedding_batch", exc, None)
             result = []
+            singles_reported = True
             for chunk in batch:
                 try:
                     async with semaphore:
                         vector = await provider.embed(chunk["content"], input_type="passage")
                     if not vector:
                         raise ValueError("Empty embedding")
+                except EmbeddingProviderUnavailableError as item_exc:
+                    record_failure("embedding", item_exc, chunk["chunk_index"])
+                    vectors[start:start + len(result)] = result
+                    return vectors
                 except Exception as item_exc:
                     record_failure("embedding", item_exc, chunk["chunk_index"])
                     vector = []
                 result.append(vector)
         for offset, vector in enumerate(result):
-            if not vector:
+            if not vector and not singles_reported:
                 record_failure("embedding", ValueError("Empty embedding"), batch[offset]["chunk_index"])
             vectors[start + offset] = vector
     return vectors

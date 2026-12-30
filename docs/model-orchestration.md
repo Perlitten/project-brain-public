@@ -28,6 +28,20 @@ NVIDIA_EMBEDDING_MODEL=nvidia/nv-embedcode-7b-v1
 
 Use `DEFAULT_LLM_PROVIDER=mock` and `DEFAULT_EMBEDDING_PROVIDER=mock` for local development without API keys.
 
+## Fallback models
+
+Hosted models get retired. `LLM_FALLBACK_MODELS` is a comma-separated list of chat models
+of the default provider. When the configured model fails, the next one answers the same call:
+
+| Failure | Model is skipped for |
+|---|---|
+| 404, 410 (missing or retired) | 6 hours |
+| 429, 5xx, timeout, NVIDIA `DEGRADED` | 5 minutes |
+| 401, 403, other 4xx | not skipped, the error is returned: another model would not help |
+
+`generate_with_metadata` returns the model that really answered. Embeddings have no fallback:
+vectors of different models are not comparable, so a new model means a new index.
+
 ## Re-index after embedding changes
 
 Changing `DEFAULT_EMBEDDING_PROVIDER`, `NVIDIA_EMBEDDING_MODEL`, or `EMBEDDING_DIMENSION` produces vectors incompatible with existing rows. After such a change:

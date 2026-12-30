@@ -383,6 +383,7 @@ async def auto_heal_stale_repositories(exclude_repository_id: int | None = None)
     """Iterate registered repositories and autonomously reindex/repair any stale or behind ones."""
     healed: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
+    provider_error: str | None = None
     indexer = FileIndexer()
     try:
         repos = await list_all_repositories()
@@ -402,16 +403,26 @@ async def auto_heal_stale_repositories(exclude_repository_id: int | None = None)
             stale = inv_dict.get("stale_embeddings") or 0
             incompatible = inv_dict.get("incompatible_embeddings") or 0
 
-            if status in ("behind", "stale", "unindexed") or missing > 0 or stale > 0 or incompatible > 0:
+            outdated = status in ("behind", "stale", "unindexed")
+            if provider_error and not outdated and (missing > 0 or stale > 0 or incompatible > 0):
+                # Only vectors are missing and the provider cannot produce any.
+                skipped.append({"path": repo.path, "reason": "embedding_provider_unavailable"})
+                continue
+            if outdated or missing > 0 or stale > 0 or incompatible > 0:
                 logger.info(f"Autonomous Self-Healing: reindexing {repo.path} (status={status}, missing={missing}, stale={stale}, incompatible={incompatible})")
                 heal_plan = await _recorded_mirror_plan(repo_p, getattr(repo, "id", None))
                 indexed_repo = await _index_with_plan(indexer, repo_p, heal_plan, clean=False)
                 backfill_res = await backfill_embeddings(indexed_repo.id)
+                repair = backfill_res.to_dict()
+                if repair.get("provider_error"):
+                    provider_error = repair["provider_error"]
+                elif repair.get("regenerated"):
+                    provider_error = None  # it answers again
                 healed.append({
                     "path": repo.path,
                     "previous_status": status,
                     "incompatible_embeddings": incompatible,
-                    "backfill": backfill_res.to_dict(),
+                    "backfill": repair,
                 })
             else:
                 skipped.append({"path": repo.path, "status": status})
