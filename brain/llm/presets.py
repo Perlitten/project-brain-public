@@ -301,6 +301,8 @@ class ResolvedEndpoint:
     max_input_chars: Optional[int] = None
     max_batch_size: Optional[int] = None
     input_type: Optional[str] = None
+    query_prefix: str = ""
+    passage_prefix: str = ""
 
     @property
     def label(self) -> str:
@@ -447,6 +449,9 @@ def resolve_embedding_endpoint(name: Optional[str], *, cfg: Any = None) -> Resol
         max_input_chars=max_input_chars,
         max_batch_size=max_batch_size,
         input_type=input_type,
+        # Not stripped: the trailing space belongs to the model's prompt.
+        query_prefix=(getattr(cfg, "EMBEDDING_QUERY_PREFIX", None) or "") if active else "",
+        passage_prefix=(getattr(cfg, "EMBEDDING_PASSAGE_PREFIX", None) or "") if active else "",
     )
 
 

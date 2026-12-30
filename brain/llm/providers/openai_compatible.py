@@ -264,6 +264,8 @@ class OpenAICompatibleEmbeddingProvider(EmbeddingProvider):
         max_input_chars: Optional[int] = None,
         max_batch_size: Optional[int] = None,
         input_type: Optional[str] = None,
+        query_prefix: str = "",
+        passage_prefix: str = "",
         extra_payload: Optional[Dict[str, Any]] = None,
         provider: str = "openai_compatible",
         label: str = "OpenAI-compatible",
@@ -281,6 +283,8 @@ class OpenAICompatibleEmbeddingProvider(EmbeddingProvider):
         self.timeout = timeout
         self.dimension = dimension
         self.input_type = input_type
+        self.query_prefix = query_prefix
+        self.passage_prefix = passage_prefix
         self.extra_payload = dict(extra_payload or {})
         # Instance attributes shadow the class defaults so the indexer
         # (MAX_INPUT_CHARS / MAX_BATCH_SIZE lookups) sees the resolved values.
@@ -300,6 +304,8 @@ class OpenAICompatibleEmbeddingProvider(EmbeddingProvider):
             max_input_chars=endpoint.max_input_chars,
             max_batch_size=endpoint.max_batch_size,
             input_type=endpoint.input_type,
+            query_prefix=endpoint.query_prefix,
+            passage_prefix=endpoint.passage_prefix,
             provider=endpoint.provider,
             label=endpoint.label,
             require_key=endpoint.requires_key,
@@ -342,6 +348,9 @@ class OpenAICompatibleEmbeddingProvider(EmbeddingProvider):
         if not texts:
             return []
 
+        # Callers that do not say which side they embed get the query prompt on both
+        # sides, which keeps their vectors comparable.
+        prefix = self.passage_prefix if kwargs.get("input_type") == "passage" else self.query_prefix
         payload_kwargs = {**self.extra_payload, **kwargs}
         if self.input_type:
             payload_kwargs.setdefault("input_type", self.input_type)
@@ -358,6 +367,8 @@ class OpenAICompatibleEmbeddingProvider(EmbeddingProvider):
                     f"input(s) to {cap} chars before embedding."
                 )
             texts = [t[:cap] if len(t) > cap else t for t in texts]
+        if prefix:
+            texts = [prefix + t for t in texts]
 
         batch_size = max(1, int(self.MAX_BATCH_SIZE or DEFAULT_EMBEDDING_BATCH_SIZE))
         headers = _auth_headers(self.api_key)

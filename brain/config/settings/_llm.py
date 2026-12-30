@@ -97,6 +97,12 @@ class SettingsLlm:
     # Unset = preset behaviour (nvidia: yes, others: no).
     EMBEDDING_SEND_INPUT_TYPE: Optional[bool] = None
 
+    # Text put in front of every input, for models that expect a task prompt
+    # (EmbeddingGemma, E5). Part of the vector: re-index after changing them.
+    EMBEDDING_QUERY_PREFIX: str = ""
+
+    EMBEDDING_PASSAGE_PREFIX: str = ""
+
     @field_validator(
         "LLM_TASK_ASK_ENABLE_THINKING", mode="before",
     )
