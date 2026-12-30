@@ -34,7 +34,7 @@ class BackfillResult:
     provider_error: Optional[str] = None
 
     def to_dict(self) -> dict:
-        result = {
+        result: dict[str, Any] = {
             "pgvector_synced": self.pgvector_synced,
             "regenerated": self.regenerated,
             "failed": self.failed,
