@@ -12,6 +12,7 @@ import pytest
 from sqlalchemy import text
 
 from brain.config.settings import settings
+from brain.embeddings import backfill
 from brain.llm.presets import resolve_embedding_endpoint
 from brain.llm.providers.openai_compatible import OpenAICompatibleEmbeddingProvider
 
@@ -123,3 +124,95 @@ async def test_memory_rows_get_vectors_of_the_new_model_once():
         async with async_session_factory() as session:
             async with session.begin():
                 await session.execute(delete(Learning).where(Learning.id == row_id))
+
+
+def _regenerate(contents, known, vectors, provider):
+    pending = [backfill.PendingChunk(i, text, f"f{i}.py", None) for i, text in enumerate(contents)]
+    saved = {}
+
+    async def replace(item, vector, _config):
+        saved[item.chunk_id] = vector
+        return True
+
+    async def known_vector(chunk_id, _digest, _config):
+        return vectors.get(chunk_id) or saved.get(chunk_id)
+
+    with (
+        patch.object(backfill, "get_embedding_config", return_value=SimpleNamespace()),
+        patch.object(backfill, "get_embedding_provider", return_value=provider),
+        patch.object(backfill, "_chunks_needing_regeneration", AsyncMock(return_value=pending)),
+        patch.object(backfill, "_chunks_by_content", AsyncMock(return_value=known)),
+        patch.object(backfill, "_known_vector", known_vector),
+        patch.object(backfill, "_replace_chunk_embedding", replace),
+    ):
+        return asyncio.run(backfill.regenerate_embeddings(1, batch_size=2)), saved
+
+
+def test_same_content_is_embedded_once():
+    provider = SimpleNamespace(embed_batch=AsyncMock(side_effect=lambda texts, **_: [[len(t)] for t in texts]))
+    result, saved = _regenerate(["a", "bb", "a", "a", "ccc"], {}, {}, provider)
+    assert [call.args[0] for call in provider.embed_batch.await_args_list] == [["a", "bb"], ["ccc"]]
+    assert (result.regenerated, result.reused, result.failed) == (5, 2, 0)
+    assert saved == {0: [1], 1: [2], 2: [1], 3: [1], 4: [3]}
+
+
+def test_vector_that_vanished_is_embedded_again():
+    provider = SimpleNamespace(embed_batch=AsyncMock(side_effect=lambda texts, **_: [[9] for _ in texts]))
+    known = {backfill.content_hash("a"): 70, backfill.content_hash("b"): 71}
+    result, saved = _regenerate(["a", "b"], known, {70: [5]}, provider)
+    assert saved == {0: [5], 1: [9]}
+    assert (result.regenerated, result.reused) == (2, 1)
+
+
+@pytest.mark.asyncio
+async def test_second_repository_copies_vectors_from_the_first():
+    from sqlalchemy import delete, select
+
+    from brain.database.models import Embedding, File, FileChunk, Repository
+    from brain.database.session import async_session_factory, init_db
+    from brain.embeddings.config import EmbeddingConfig
+    from brain.embeddings.constants import EMBEDDING_DIMENSION
+
+    try:
+        await init_db()
+    except Exception as exc:
+        pytest.skip(f"PostgreSQL unavailable: {type(exc).__name__}")
+    config = EmbeddingConfig(provider="reuse", model="reuse-test", dimension=EMBEDDING_DIMENSION)
+    provider = SimpleNamespace(
+        embed_batch=AsyncMock(side_effect=lambda texts, **_: [[0.25] * EMBEDDING_DIMENSION for _ in texts]))
+    repos = []
+    try:
+        async with async_session_factory() as session:
+            async with session.begin():
+                for name in ("one", "two"):
+                    repo = Repository(name=f"reuse-{name}", path=f"/reuse/{name}")
+                    session.add(repo)
+                    await session.flush()
+                    repos.append(repo.id)
+                    file = File(repository_id=repo.id, path="src/a.py", hash="h", size_bytes=1)
+                    session.add(file)
+                    await session.flush()
+                    session.add(FileChunk(file_id=file.id, chunk_index=0, content="def reuse(): pass",
+                                          start_line=1, end_line=1))
+        with (
+            patch.object(backfill, "get_embedding_config", return_value=config),
+            patch.object(backfill, "get_embedding_provider", return_value=provider),
+        ):
+            first = await backfill.regenerate_embeddings(repos[0])
+            second = await backfill.regenerate_embeddings(repos[1])
+            third = await backfill.regenerate_embeddings(repos[1])
+        assert (first.regenerated, first.reused) == (1, 0)
+        assert (second.regenerated, second.reused) == (1, 1)
+        assert third.regenerated == 0
+        assert provider.embed_batch.await_count == 1
+        async with async_session_factory() as session:
+            rows = (await session.execute(
+                select(Embedding.entity_id, FileChunk.id)
+                .join(FileChunk, FileChunk.embedding_id == Embedding.id)
+                .where(Embedding.model == "reuse-test"))).all()
+        assert len(rows) == 2 and all(owner == chunk for owner, chunk in rows)
+    finally:
+        async with async_session_factory() as session:
+            async with session.begin():
+                await session.execute(delete(Repository).where(Repository.path.like("/reuse/%")))
+                await session.execute(delete(Embedding).where(Embedding.model == "reuse-test"))
