@@ -238,6 +238,7 @@ async def _ensure_embedding_vector_column(conn: AsyncConnection, dimension: int)
                         dimension = COALESCE(dimension, {dimension})
                     WHERE embedding IS NULL
                       AND vector_data IS NOT NULL
+                      AND (dimension IS NULL OR dimension = {dimension})
                       AND jsonb_array_length(vector_data::jsonb) = {dimension}
                     """  # nosec B608
                 )
