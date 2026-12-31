@@ -266,13 +266,15 @@ async def _create_pgvector_index(conn: AsyncConnection, dimension: int, ops: str
     # backend memory instead.
     await conn.execute(text("SET LOCAL max_parallel_maintenance_workers = 0"))
     if dimension <= PGVECTOR_VECTOR_MAX_DIM:
+        # HNSW, not IVFFlat: IVFFlat fixes its clusters when it is built, so an index made on
+        # an empty table (new install, model switch) misses most neighbours of later rows.
+        await conn.execute(text("DROP INDEX IF EXISTS idx_embeddings_vector_cosine"))
         await conn.execute(
             text(
                 f"""
-                CREATE INDEX IF NOT EXISTS idx_embeddings_vector_cosine
+                CREATE INDEX IF NOT EXISTS idx_embeddings_vector_hnsw
                 ON embeddings
-                USING ivfflat (embedding {ops})
-                WITH (lists = 100)
+                USING hnsw (embedding {ops})
                 WHERE embedding IS NOT NULL
                   AND dimension = {dimension}
                 """

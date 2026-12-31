@@ -216,3 +216,37 @@ async def test_second_repository_copies_vectors_from_the_first():
             async with session.begin():
                 await session.execute(delete(Repository).where(Repository.path.like("/reuse/%")))
                 await session.execute(delete(Embedding).where(Embedding.model == "reuse-test"))
+
+
+@pytest.mark.asyncio
+async def test_small_vectors_get_an_index_that_works_when_built_empty():
+    from brain.database import migrations
+    from brain.database.session import async_engine, init_db
+
+    try:
+        await init_db()
+    except Exception as exc:
+        pytest.skip(f"PostgreSQL unavailable: {type(exc).__name__}")
+    async with async_engine.connect() as conn:
+        outer = await conn.begin()
+        try:
+            await conn.execute(text("CREATE TEMP TABLE embeddings (embedding vector(3), dimension int)"))
+            await conn.execute(text(
+                "CREATE INDEX idx_embeddings_vector_cosine ON embeddings USING ivfflat (embedding vector_cosine_ops)"))
+            await migrations._create_pgvector_index(conn, 3, "vector_cosine_ops")
+            await conn.execute(text(
+                "INSERT INTO embeddings SELECT ARRAY[cos(i/50.0), sin(i/50.0), 0.1]::vector, 3 "
+                "FROM generate_series(1, 300) i"))
+            indexes = (await conn.execute(text(
+                "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname LIKE 'pg_temp%' "
+                "AND tablename = 'embeddings'"))).all()
+            assert [row.indexname for row in indexes] == ["idx_embeddings_vector_hnsw"]
+            assert "USING hnsw" in indexes[0].indexdef
+            await conn.execute(text("SET LOCAL enable_seqscan = off"))
+            query = ("SELECT dimension FROM embeddings WHERE embedding IS NOT NULL AND dimension = 3 "
+                     "ORDER BY embedding <=> '[1,0,0.1]' LIMIT 10")
+            plan = "\n".join((await conn.execute(text("EXPLAIN " + query))).scalars())
+            assert "idx_embeddings_vector_hnsw" in plan
+            assert len((await conn.execute(text(query))).all()) == 10
+        finally:
+            await outer.rollback()
