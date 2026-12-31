@@ -1,6 +1,18 @@
 # Woodpecker migration and cutover
 
-## Current state
+## Since 2026-12-31: verification runs on GitHub Actions
+
+All nine release checks moved to `.github/workflows/ci.yml`. GitHub's standard
+runners are free for public repositories and include Windows and a real Docker
+daemon, which the retired workstation agents used to provide. The release gates
+read one green main-push run of `ci.yml` for the exact revision
+(`BRAIN_CI_PROVIDER=github`, `BRAIN_GITHUB_REPOSITORY`,
+`BRAIN_GITHUB_CI_WORKFLOW=ci.yml`, `BRAIN_GITHUB_TOKEN` with Actions read access).
+The Woodpecker verification workflows are removed, so `BRAIN_CI_PROVIDER=woodpecker`
+fails closed. The remaining `.woodpecker/` files are the tag, cron and manual jobs.
+In GitHub, only `ci.yml` and `codeql.yml` are enabled. The text below is history.
+
+## State at the original migration
 
 The configuration migration is staged and the repository is now activated on
 Woodpecker. GitHub Actions have been disabled in repository settings to stop

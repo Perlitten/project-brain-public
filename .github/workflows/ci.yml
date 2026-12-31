@@ -9,6 +9,14 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request replaces its unfinished run. Runs on main are never
+# cancelled: the release gate needs a complete result for every main revision.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# The release gates accept one green main-push run of this file, so every check a
+# release needs must be a job here (tests/test_github_ci.py).
 jobs:
   lite:
     strategy:
@@ -16,6 +24,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -30,6 +39,7 @@ jobs:
 
   public-privacy:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
@@ -44,6 +54,7 @@ jobs:
 
   web:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: apps/web
@@ -93,8 +104,38 @@ jobs:
           BRAIN_TEST_REQUIRE_DOCKER: "1"
         run: pytest tests/test_team_execution_container.py -m real_docker -v -p no:cacheprovider
 
+  team-proxy:
+    # The real Caddyfile in front of the API and the dashboard, in throwaway containers.
+    # See docs/operations/TEAM_DEPLOY.md#checking-the-https-front.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check the HTTPS front in throwaway containers
+        run: python3 scripts/team_proxy_check.py
+
+  codeql:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      security-events: write
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [python, javascript-typescript]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+      - uses: github/codeql-action/analyze@v4
+
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 150
     services:
       postgres:
         image: pgvector/pgvector:pg15
@@ -131,7 +172,7 @@ jobs:
           --health-retries 12
 
     env:
-      POSTGRES_HOST: localhost
+      POSTGRES_HOST: 127.0.0.1
       POSTGRES_PORT: 5433
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres_password
@@ -145,9 +186,12 @@ jobs:
       DEFAULT_EMBEDDING_PROVIDER: mock
       TARGET_REPO_PATH: .
       REPO_ROOT: .
+      BRAIN_CI_REQUIRE_SERVICES: "1"
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-python@v7
         with:
@@ -159,40 +203,14 @@ jobs:
           pip install --require-hashes -r requirements-dev.lock
           pip install --no-deps -e .
 
-      - name: Lint with ruff
-        run: ruff check .
-
-      - name: Verify legal inventory against pinned dependencies
-        run: python scripts/check_third_party_notices.py
-
-      - name: Type check ratchet (mypy, non-increasing baseline)
-        run: bash scripts/mypy_gate.sh
-
-      - name: Migration check (fresh init + idempotent re-apply)
-        run: python scripts/check_migrations.py
-
-      - name: Run tests (with coverage)
-        run: pytest -q --cov=brain --cov=apps --cov-report=term-missing --cov-report=xml:coverage.xml
+      # One script for lint, types, migrations, the whole suite with coverage, the
+      # PostgreSQL race and restore checks, and the wheel smoke test.
+      - name: Full verification
+        run: bash scripts/ci/test.sh
         env:
           # Optional comma/newline-separated extra banned phrases (repo secret),
           # hashed on the fly by the privacy denylist test. Empty is fine.
           PRIVACY_DENYLIST: ${{ secrets.PRIVACY_DENYLIST }}
-
-      - name: Team authority PostgreSQL race, native MCP and restore checks
-        run: |
-          PGPASSWORD="$POSTGRES_PASSWORD" psql -h "$POSTGRES_HOST" -p "$POSTGRES_PORT" -U "$POSTGRES_USER" -d postgres -v ON_ERROR_STOP=1 \
-            -c "CREATE USER fixture WITH CREATEDB PASSWORD 'fixture_local_only'" \
-            -c "CREATE DATABASE brain_team_test OWNER fixture"
-          TEST_TEAM_POSTGRES_URL="postgresql+asyncpg://fixture:fixture_local_only@127.0.0.1:$POSTGRES_PORT/brain_team_test" \
-            pytest tests/test_team_foundations.py tests/test_team_transport.py tests/test_team_restore.py \
-            tests/test_team_invitations.py tests/test_team_restore_fence.py tests/test_team_execution.py \
-            tests/test_team_lock_order.py tests/test_team_execution_llm_artifacts.py tests/test_memory_cas_concurrency.py -q
-          # Keep the untrusted vector extension out of the restricted-role restore fixture's dump.
-          # Only the following memory-lock regressions require it.
-          PGPASSWORD="$POSTGRES_PASSWORD" psql -h "$POSTGRES_HOST" -p "$POSTGRES_PORT" -U "$POSTGRES_USER" -d brain_team_test -v ON_ERROR_STOP=1 \
-            -c "CREATE EXTENSION IF NOT EXISTS vector"
-          TEST_TEAM_POSTGRES_URL="postgresql+asyncpg://fixture:fixture_local_only@127.0.0.1:$POSTGRES_PORT/brain_team_test" \
-            pytest tests/test_team_locking_postgres.py -q
 
       - name: Coverage summary
         run: |
@@ -206,14 +224,3 @@ jobs:
         with:
           name: coverage-xml
           path: coverage.xml
-
-      - name: Build wheel + clean-install smoke
-        run: |
-          python -m pip install build
-          python -m build --wheel --sdist --outdir dist/
-          python scripts/check_third_party_notices.py dist/*.whl dist/*.tar.gz
-          python -m venv /tmp/whlvenv
-          /tmp/whlvenv/bin/pip install --require-hashes -r requirements.lock
-          /tmp/whlvenv/bin/pip install --no-deps dist/*.whl
-          /tmp/whlvenv/bin/brain --help >/dev/null
-          echo "wheel installs and 'brain --help' entrypoint works"

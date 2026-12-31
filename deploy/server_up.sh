@@ -355,9 +355,10 @@ try:
     runs = json.load(open(path, encoding="utf-8")).get("workflow_runs", [])
 except (OSError, ValueError, AttributeError) as exc:
     raise SystemExit(f"ERROR: invalid GitHub CI response: {type(exc).__name__}")
-matching = [run for run in runs if run.get("head_sha") == sha]
+matching = [run for run in runs if run.get("head_sha") == sha
+            and run.get("event") == "push" and run.get("head_branch") == "main"]
 if not matching:
-    raise SystemExit("ERROR: no CI run exists for the release SHA")
+    raise SystemExit("ERROR: no main-push CI run exists for the release SHA")
 latest = max(matching, key=lambda run: run.get("run_started_at") or run.get("created_at") or "")
 if latest.get("status") != "completed" or latest.get("conclusion") != "success":
     raise SystemExit(

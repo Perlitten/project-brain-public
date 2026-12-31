@@ -8,7 +8,7 @@ export RELEASE_TAG="$CI_COMMIT_TAG"
 
 export GITHUB_REPOSITORY="$CI_REPO" GH_TOKEN="$GITHUB_TOKEN"
 
-export BRAIN_CI_PROVIDER=woodpecker BRAIN_RELEASE_OUTPUT="$PWD/.release-identity"
+export BRAIN_CI_PROVIDER=github BRAIN_RELEASE_OUTPUT="$PWD/.release-identity"
 
 command -v gh; command -v syft; command -v docker; command -v python3.12
 
