@@ -1,10 +1,8 @@
 name: CodeQL
 
 on:
-  push:
-    branches: [main, master]
-  pull_request:
-    branches: [main, master]
+  # Pushes and pull requests are analysed by the codeql job in ci.yml.
+  workflow_dispatch:
   schedule:
     - cron: "17 4 * * 1"
 
