@@ -25,6 +25,7 @@ def _regenerate(provider, count=40):
         patch.object(backfill, "get_embedding_config", return_value=SimpleNamespace()),
         patch.object(backfill, "get_embedding_provider", return_value=provider),
         patch.object(backfill, "_chunks_needing_regeneration", AsyncMock(return_value=_pending(count))),
+        patch.object(backfill, "_chunks_by_content", AsyncMock(return_value={})),
         patch.object(backfill, "_replace_chunk_embedding", AsyncMock(return_value=True)),
     ):
         return asyncio.run(backfill.regenerate_embeddings(1))

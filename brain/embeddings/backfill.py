@@ -13,7 +13,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from brain.database.models import Embedding, File, FileChunk
 from brain.database.session import async_session_factory
 from brain.workers.db_fencing import assert_current_db_fence
-from brain.embeddings.config import EmbeddingConfig, get_embedding_config
+from brain.embeddings.config import EmbeddingConfig, content_hash, get_embedding_config
 from brain.embeddings.pgvector_sql import pgvector_cast_type, pgvector_index_dimension
 from brain.embeddings.integrity import _embedding_reason
 from brain.embeddings.store import build_embedding_record
@@ -27,6 +27,8 @@ from brain.workers.runtime import check_job_lease
 class BackfillResult:
     pgvector_synced: int = 0
     regenerated: int = 0
+    # Part of ``regenerated``: copied from a chunk with the same content, no provider call.
+    reused: int = 0
     failed: int = 0
     skipped: int = 0
     # Chunks left without an individual attempt when the provider went away.
@@ -40,6 +42,8 @@ class BackfillResult:
             "failed": self.failed,
             "skipped": self.skipped,
         }
+        if self.reused:
+            result["reused"] = self.reused
         if self.provider_error:
             result["provider_error"] = self.provider_error
             result["unattempted"] = self.unattempted
@@ -173,6 +177,43 @@ async def _chunks_needing_regeneration(
     return pending
 
 
+async def _chunks_by_content(config: EmbeddingConfig, wanted: set[str]) -> dict[str, int]:
+    """Map content hash to a chunk that already has a vector of the current model.
+
+    Mirrors, clones and forks hold the same files, so one vector serves them all.
+    """
+    if not wanted:
+        return {}
+    async with async_session_factory() as session:
+        rows = await session.execute(
+            select(Embedding.content_hash, FileChunk.id)
+            .join(FileChunk, FileChunk.embedding_id == Embedding.id)
+            .where(
+                Embedding.provider == config.provider,
+                Embedding.model == config.model,
+                Embedding.dimension == config.dimension,
+                Embedding.embedding.isnot(None),
+            )
+        )
+        return {digest: chunk_id for digest, chunk_id in rows if digest in wanted}
+
+
+async def _known_vector(chunk_id: int, digest: str, config: EmbeddingConfig) -> Optional[List[float]]:
+    """Read the vector to copy; None when that chunk changed in the meantime."""
+    async with async_session_factory() as session:
+        vector = await session.scalar(
+            select(Embedding.vector_data)
+            .join(FileChunk, FileChunk.embedding_id == Embedding.id)
+            .where(
+                FileChunk.id == chunk_id,
+                Embedding.content_hash == digest,
+                Embedding.provider == config.provider,
+                Embedding.model == config.model,
+            )
+        )
+    return list(vector) if vector and len(vector) == config.dimension else None
+
+
 async def _replace_chunk_embedding(
     item: PendingChunk,
     vector: List[float],
@@ -237,9 +278,23 @@ async def regenerate_embeddings(
         logger.error(f"Embedding backfill stopped, {result.unattempted} chunk(s) not attempted: {result.provider_error}")
         return result
 
+    known = await _chunks_by_content(config, {content_hash(item.content) for item in pending})
+
+    async def reuse(item: PendingChunk) -> bool:
+        digest = content_hash(item.content)
+        source = known.get(digest)
+        vector = await _known_vector(source, digest, config) if source is not None else None
+        if vector is None or not await _replace_chunk_embedding(item, vector, config):
+            return False
+        result.regenerated += 1
+        result.reused += 1
+        return True
+
     consecutive_failures = 0
     for start in range(0, len(pending), batch_size):
-        batch = pending[start : start + batch_size]
+        batch = [item for item in pending[start : start + batch_size] if not await reuse(item)]
+        if not batch:
+            continue
         texts = [item.content for item in batch]
         try:
             vectors = await provider.embed_batch(texts, input_type="passage")
@@ -282,6 +337,7 @@ async def regenerate_embeddings(
                 consecutive_failures = 0
                 if await _replace_chunk_embedding(item, vector, config):
                     result.regenerated += 1
+                    # Not remembered: this vector may come from a shortened text.
                 else:
                     result.failed += 1
             continue
@@ -290,6 +346,7 @@ async def regenerate_embeddings(
         for item, vector in zip(batch, vectors):
             if await _replace_chunk_embedding(item, vector, config):
                 result.regenerated += 1
+                known[content_hash(item.content)] = item.chunk_id
             else:
                 result.failed += 1
 
@@ -323,6 +380,7 @@ async def backfill_embeddings(
         dry_run=dry_run,
     )
     result.regenerated = regen.regenerated
+    result.reused = regen.reused
     result.failed = regen.failed
     result.skipped = regen.skipped
     result.unattempted = regen.unattempted

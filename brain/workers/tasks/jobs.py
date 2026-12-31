@@ -310,6 +310,10 @@ async def run_memory_consolidation(params: Dict[str, Any]) -> Dict[str, Any]:
         require_approval=require_approval,
         dry_run=params.get("dry_run", False),
     )
+    if not params.get("dry_run", False):
+        from brain.memory.embedding_refresh import refresh_memory_embeddings
+
+        report["embeddings_refreshed"] = await refresh_memory_embeddings()
     report["status"] = "completed"
     report["scheduled"] = bool(params.get("scheduled"))
     return report

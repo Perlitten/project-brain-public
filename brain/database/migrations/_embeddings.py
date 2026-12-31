@@ -12,6 +12,11 @@ async def _ensure_embedding_column(conn: AsyncConnection, table: str) -> None:
     """Add the pgvector ``embedding`` column to a memory table (memory_learnings,
     memory_episodes, memory_skills all repeat this block)."""
     vec_type = pgvector_column_sql_type(EMBEDDING_DIMENSION)
+    current_type, _ = await _current_vector_column_type(conn, table)
+    if current_type is not None and current_type != vec_type:
+        # Old vectors cannot be compared with the new model's; the memory job makes new ones.
+        logger.warning(f"{table}.embedding is {current_type}, configured {vec_type}; recreating the column.")
+        await conn.execute(text(f"ALTER TABLE {table} DROP COLUMN embedding"))
     await conn.execute(text(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS embedding {vec_type}"))
 
 
@@ -175,7 +180,7 @@ async def _ensure_pgvector_extension(conn: AsyncConnection) -> bool:
         return False
 
 
-async def _current_vector_column_type(conn: AsyncConnection) -> tuple[str | None, int | None]:
+async def _current_vector_column_type(conn: AsyncConnection, table: str = "embeddings") -> tuple[str | None, int | None]:
     try:
         row = (
             await conn.execute(
@@ -186,11 +191,12 @@ async def _current_vector_column_type(conn: AsyncConnection) -> tuple[str | None
                     FROM pg_attribute a
                     JOIN pg_class c ON a.attrelid = c.oid
                     JOIN pg_type t ON a.atttypid = t.oid
-                    WHERE c.relname = 'embeddings'
+                    WHERE a.attrelid = to_regclass(:table)
                       AND a.attname = 'embedding'
                       AND NOT a.attisdropped
                     """
-                )
+                ),
+                {"table": table},
             )
         ).first()
         if not row or row[0] is None:
@@ -260,13 +266,15 @@ async def _create_pgvector_index(conn: AsyncConnection, dimension: int, ops: str
     # backend memory instead.
     await conn.execute(text("SET LOCAL max_parallel_maintenance_workers = 0"))
     if dimension <= PGVECTOR_VECTOR_MAX_DIM:
+        # HNSW, not IVFFlat: IVFFlat fixes its clusters when it is built, so an index made on
+        # an empty table (new install, model switch) misses most neighbours of later rows.
+        await conn.execute(text("DROP INDEX IF EXISTS idx_embeddings_vector_cosine"))
         await conn.execute(
             text(
                 f"""
-                CREATE INDEX IF NOT EXISTS idx_embeddings_vector_cosine
+                CREATE INDEX IF NOT EXISTS idx_embeddings_vector_hnsw
                 ON embeddings
-                USING ivfflat (embedding {ops})
-                WITH (lists = 100)
+                USING hnsw (embedding {ops})
                 WHERE embedding IS NOT NULL
                   AND dimension = {dimension}
                 """

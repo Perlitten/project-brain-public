@@ -55,6 +55,23 @@ DEFAULT_EMBEDDING_PROVIDER=ollama
 LLM_MODEL=llama3.1
 ```
 
+### Local embeddings that understand several languages
+
+EmbeddingGemma 300M on a llama.cpp server needs no key and no GPU. The model expects a prompt
+in front of each text, so set both prefixes and keep the space at the end:
+
+```bash
+llama-server -m embeddinggemma-300M-Q8_0.gguf --embedding --pooling mean \
+  --ctx-size 8192 --batch-size 2048 --ubatch-size 2048 --parallel 4
+
+DEFAULT_EMBEDDING_PROVIDER=openai_compatible
+EMBEDDING_BASE_URL=http://embeddings:8080/v1
+EMBEDDING_MODEL=embeddinggemma-300m
+EMBEDDING_DIMENSION=768
+EMBEDDING_QUERY_PREFIX="task: search result | query: "
+EMBEDDING_PASSAGE_PREFIX="title: none | text: "
+```
+
 Changing the embedding provider/model/dimension on an existing database
 requires a full re-index; `brain doctor` fails early when the configured
 dimension is unknown or contradicts the preset, and the embedding client

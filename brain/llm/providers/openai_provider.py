@@ -64,6 +64,8 @@ class OpenAIEmbeddingProvider(OpenAICompatibleEmbeddingProvider):
             max_input_chars=endpoint.max_input_chars,
             max_batch_size=endpoint.max_batch_size,
             input_type=endpoint.input_type,
+            query_prefix=endpoint.query_prefix,
+            passage_prefix=endpoint.passage_prefix,
             provider=endpoint.provider,
             label=endpoint.label,
             require_key=endpoint.requires_key,
