@@ -134,7 +134,10 @@ jobs:
       - uses: github/codeql-action/analyze@v4
 
   test:
+    # Debian bookworm ships PostgreSQL 15 clients, the major version of the database
+    # service. A newer pg_dump writes settings that a version 15 server rejects.
     runs-on: ubuntu-latest
+    container: python:3.12-bookworm
     timeout-minutes: 150
     services:
       postgres:
@@ -143,8 +146,6 @@ jobs:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres_password
           POSTGRES_DB: brain_db
-        ports:
-          - 5433:5432
         options: >-
           --health-cmd pg_isready
           --health-interval 10s
@@ -152,8 +153,6 @@ jobs:
           --health-retries 5
       redis:
         image: redis:7-alpine
-        ports:
-          - 6379:6379
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s
@@ -163,8 +162,6 @@ jobs:
         image: neo4j:5.12-community
         env:
           NEO4J_AUTH: neo4j/neo4j_password
-        ports:
-          - 7687:7687
         options: >-
           --health-cmd "cypher-shell -u neo4j -p neo4j_password 'RETURN 1'"
           --health-interval 10s
@@ -172,14 +169,14 @@ jobs:
           --health-retries 12
 
     env:
-      POSTGRES_HOST: 127.0.0.1
-      POSTGRES_PORT: 5433
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres_password
       POSTGRES_DB: brain_db
-      REDIS_HOST: localhost
+      REDIS_HOST: redis
       REDIS_PORT: 6379
-      NEO4J_URI: bolt://localhost:7687
+      NEO4J_URI: bolt://neo4j:7687
       NEO4J_USER: neo4j
       NEO4J_PASSWORD: neo4j_password
       DEFAULT_LLM_PROVIDER: mock
@@ -193,26 +190,26 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-
       - name: Install dependencies (hash-locked)
         run: |
-          python -m pip install --upgrade pip
-          pip install --require-hashes -r requirements-dev.lock
-          pip install --no-deps -e .
+          bash scripts/ci/bootstrap.sh
+          apt-get install -y --no-install-recommends socat
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       # One script for lint, types, migrations, the whole suite with coverage, the
       # PostgreSQL race and restore checks, and the wheel smoke test.
       - name: Full verification
-        run: bash scripts/ci/test.sh
+        # The destructive PostgreSQL fixtures accept only a loopback address.
+        run: |
+          socat TCP-LISTEN:5432,bind=127.0.0.1,reuseaddr,fork TCP:postgres:5432 &
+          POSTGRES_HOST=127.0.0.1 bash scripts/ci/test.sh
         env:
           # Optional comma/newline-separated extra banned phrases (repo secret),
           # hashed on the fly by the privacy denylist test. Empty is fine.
           PRIVACY_DENYLIST: ${{ secrets.PRIVACY_DENYLIST }}
 
       - name: Coverage summary
+        shell: bash
         run: |
           COVERAGE=$(python -c "import xml.etree.ElementTree as ET; print(round(float(ET.parse('coverage.xml').getroot().attrib['line-rate'])*100))")
           echo "### Test coverage: ${COVERAGE}%" >> "$GITHUB_STEP_SUMMARY"

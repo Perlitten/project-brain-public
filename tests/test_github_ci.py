@@ -40,7 +40,7 @@ def test_platforms_languages_and_real_docker_are_covered():
     assert set(jobs["codeql"]["strategy"]["matrix"]["language"]) == {"python", "javascript-typescript"}
     assert any(step.get("env", {}).get("BRAIN_TEST_REQUIRE_DOCKER") == "1"
                for step in jobs["container-real-docker"]["steps"])
-    assert any(step.get("run") == "bash scripts/ci/test.sh" for step in jobs["test"]["steps"])
+    assert any("bash scripts/ci/test.sh" in step.get("run", "") for step in jobs["test"]["steps"])
 
 
 def test_main_runs_are_never_cancelled_and_the_token_is_read_only():
