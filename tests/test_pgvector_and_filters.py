@@ -74,6 +74,10 @@ def test_failed_pgvector_index_build_keeps_column_swap():
         migrations._current_vector_column_type = original
 
     assert "ALTER TABLE embeddings ADD COLUMN embedding halfvec(2048)" in conn.sql
+    # Rows of another width are skipped without parsing their JSON: that took minutes on a large
+    # index, on every start and every job after a model switch.
+    copy = next(sql for sql in conn.sql if sql.startswith("UPDATE embeddings SET embedding"))
+    assert copy.index("(dimension IS NULL OR dimension = 2048)") < copy.index("AND jsonb_array_length(")
     build = conn.sql.index("SET LOCAL max_parallel_maintenance_workers = 0")
     assert conn.sql[build - 1] == "SAVEPOINT"
     assert conn.sql[build + 1].startswith("CREATE INDEX IF NOT EXISTS idx_embeddings_vector_hnsw_half")
