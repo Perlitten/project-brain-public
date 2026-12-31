@@ -18,6 +18,7 @@ from brain.embeddings.pgvector_sql import pgvector_cast_type, pgvector_index_dim
 from brain.embeddings.integrity import _embedding_reason
 from brain.embeddings.store import build_embedding_record
 from brain.llm import get_embedding_provider
+from brain.llm.providers.base import EmbeddingProviderUnavailableError
 from brain.search.filters import should_exclude_from_retrieval
 from brain.workers.runtime import check_job_lease
 
@@ -28,14 +29,21 @@ class BackfillResult:
     regenerated: int = 0
     failed: int = 0
     skipped: int = 0
+    # Chunks left without an individual attempt when the provider went away.
+    unattempted: int = 0
+    provider_error: Optional[str] = None
 
     def to_dict(self) -> dict:
-        return {
+        result: dict[str, Any] = {
             "pgvector_synced": self.pgvector_synced,
             "regenerated": self.regenerated,
             "failed": self.failed,
             "skipped": self.skipped,
         }
+        if self.provider_error:
+            result["provider_error"] = self.provider_error
+            result["unattempted"] = self.unattempted
+        return result
 
 
 @dataclass
@@ -47,6 +55,9 @@ class PendingChunk:
 
 
 ADAPTIVE_RETRY_CHARS = (1536, 1024, 768, 512, 256, 128)
+# After this many failures in a row, ask the provider for a plain text to tell
+# an outage from a run of inputs it cannot embed.
+MAX_CONSECUTIVE_FAILURES = 8
 
 
 def _clean_retry_text(text: str, max_chars: int) -> str:
@@ -71,6 +82,8 @@ async def _embed_with_adaptive_retry(provider, item: PendingChunk) -> List[float
         retry_text = _clean_retry_text(item.content, max_chars)
         try:
             return await provider.embed(retry_text, input_type="passage")
+        except EmbeddingProviderUnavailableError:
+            raise
         except Exception as exc:
             last_exc = exc
             logger.warning(
@@ -218,6 +231,13 @@ async def regenerate_embeddings(
         result.skipped = len(pending)
         return result
 
+    def stop(reason: Exception) -> BackfillResult:
+        result.provider_error = str(reason) or type(reason).__name__
+        result.unattempted = len(pending) - result.regenerated - result.failed
+        logger.error(f"Embedding backfill stopped, {result.unattempted} chunk(s) not attempted: {result.provider_error}")
+        return result
+
+    consecutive_failures = 0
     for start in range(0, len(pending), batch_size):
         batch = pending[start : start + batch_size]
         texts = [item.content for item in batch]
@@ -225,11 +245,16 @@ async def regenerate_embeddings(
             vectors = await provider.embed_batch(texts, input_type="passage")
             if len(vectors) != len(batch):
                 raise ValueError("Embedding repair batch cardinality mismatch")
+        except EmbeddingProviderUnavailableError as exc:
+            return stop(exc)
         except Exception as exc:
             logger.error(f"Embedding batch failed at offset {start}: {exc}")
             for item in batch:
                 try:
                     vector = await provider.embed(item.content, input_type="passage")
+                except EmbeddingProviderUnavailableError as item_exc:
+                    result.failed += 1
+                    return stop(item_exc)
                 except Exception as item_exc:
                     logger.error(
                         f"  chunk {item.chunk_id} ({item.file_path}): "
@@ -237,19 +262,31 @@ async def regenerate_embeddings(
                     )
                     try:
                         vector = await _embed_with_adaptive_retry(provider, item)
+                    except EmbeddingProviderUnavailableError as adaptive_exc:
+                        result.failed += 1
+                        return stop(adaptive_exc)
                     except Exception as adaptive_exc:
                         result.failed += 1
+                        consecutive_failures += 1
                         logger.error(
                             f"  chunk {item.chunk_id} ({item.file_path}): "
                             f"adaptive retry exhausted: {adaptive_exc}"
                         )
+                        if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                            try:
+                                await provider.embed("health check", input_type="passage")
+                            except Exception as probe_exc:
+                                return stop(probe_exc)
+                            consecutive_failures = 0
                         continue
+                consecutive_failures = 0
                 if await _replace_chunk_embedding(item, vector, config):
                     result.regenerated += 1
                 else:
                     result.failed += 1
             continue
 
+        consecutive_failures = 0
         for item, vector in zip(batch, vectors):
             if await _replace_chunk_embedding(item, vector, config):
                 result.regenerated += 1
@@ -288,4 +325,6 @@ async def backfill_embeddings(
     result.regenerated = regen.regenerated
     result.failed = regen.failed
     result.skipped = regen.skipped
+    result.unattempted = regen.unattempted
+    result.provider_error = regen.provider_error
     return result

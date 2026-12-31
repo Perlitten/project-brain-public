@@ -14,6 +14,7 @@ keyless servers (Ollama, LM Studio, vLLM) work without a dummy key.
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -22,15 +23,42 @@ from loguru import logger
 from brain.llm.presets import (
     ResolvedEndpoint,
     join_url,
+    normalize_provider_name,
     resolve_embedding_endpoint,
     resolve_llm_endpoint,
     resolve_summarizer_endpoint,
 )
-from brain.llm.providers.base import EmbeddingProvider, LLMProvider, SummarizerProvider
+from brain.llm.providers.base import (
+    EmbeddingProvider,
+    EmbeddingProviderUnavailableError,
+    LLMProvider,
+    SummarizerProvider,
+)
 from brain.config.settings import settings
 
 _RETRYABLE_STATUS = (429, 500, 502, 503, 504)
+# The endpoint, model or account is the problem, never the input text.
+_UNAVAILABLE_STATUS = (401, 402, 403, 404, 410)
 DEFAULT_EMBEDDING_BATCH_SIZE = 64
+
+# Chat models that recently failed, keyed by (api_url, model) -> monotonic time
+# after which they are tried again. Shared by every client in the process.
+_model_cooldowns: Dict[tuple[str, str], float] = {}
+_RETIRED_COOLDOWN_S = 6 * 3600.0
+_FAILING_COOLDOWN_S = 300.0
+
+
+def _model_failure_cooldown(exc: Exception) -> Optional[float]:
+    """Seconds to avoid this model, or None when another model would not help."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        if status in (404, 410):
+            return _RETIRED_COOLDOWN_S
+        # NVIDIA reports a broken deployment as 400 "DEGRADED function cannot be invoked".
+        if status in _RETRYABLE_STATUS or (status == 400 and "DEGRADED" in exc.response.text):
+            return _FAILING_COOLDOWN_S
+        return None  # bad key or bad request: every model would answer the same
+    return _FAILING_COOLDOWN_S if isinstance(exc, (httpx.TransportError, ValueError)) else None
 
 
 class EmbeddingDimensionMismatchError(ValueError):
@@ -75,6 +103,20 @@ class OpenAICompatibleLLMProvider(LLMProvider):
         self.key_source = key_source
         self.timeout = timeout
         self.api_url = join_url(self.base_url, "chat/completions") if self.base_url else ""
+
+    def _candidate_models(self, requested: str) -> List[str]:
+        """Requested model first, then LLM_FALLBACK_MODELS; cooling-down models last.
+
+        Fallback names belong to the default LLM provider, so clients for other
+        providers never use them. Embeddings have no fallback on purpose: vectors
+        of different models are not comparable.
+        """
+        models = [requested]
+        if self.provider == normalize_provider_name(settings.DEFAULT_LLM_PROVIDER):
+            models += [name.strip() for name in (settings.LLM_FALLBACK_MODELS or "").split(",") if name.strip()]
+        models = list(dict.fromkeys(models))
+        now = time.monotonic()
+        return sorted(models, key=lambda name: _model_cooldowns.get((self.api_url, name), 0.0) > now)
 
     @classmethod
     def from_endpoint(cls, endpoint: ResolvedEndpoint, **overrides: Any) -> "OpenAICompatibleLLMProvider":
@@ -127,9 +169,42 @@ class OpenAICompatibleLLMProvider(LLMProvider):
             messages.append({"role": "system", "content": system_instruction})
         messages.append({"role": "user", "content": prompt})
 
-        payload = {"model": self.model, "messages": messages, **kwargs}
+        # One identity for the request, the cooldown and the reported model.
+        requested = str(kwargs.pop("model", None) or self.model)
+        candidates = self._candidate_models(requested)
+        for position, model in enumerate(candidates):
+            last = position == len(candidates) - 1
+            started = time.monotonic()
+            # Chat template switches are written for the requested model only.
+            options = kwargs if model == requested else {
+                name: value for name, value in kwargs.items() if name != "chat_template_kwargs"}
+            try:
+                # Retrying one model is only worth the wait when nothing else is left.
+                result = await self._chat(
+                    api_url, {"model": model, "messages": messages, **options},
+                    retries=max(1, settings.LLM_MAX_RETRIES) if last else 1,
+                )
+            except asyncio.CancelledError:
+                # A caller deadline hit a hanging model: do not start with it next time.
+                if not last and time.monotonic() - started >= 10.0:
+                    _model_cooldowns[(self.api_url, model)] = time.monotonic() + _FAILING_COOLDOWN_S
+                raise
+            except Exception as exc:
+                cooldown = _model_failure_cooldown(exc)
+                if cooldown is None:
+                    raise
+                _model_cooldowns[(self.api_url, model)] = time.monotonic() + cooldown
+                if last:
+                    raise
+                logger.warning("{} model {} failed ({}), switching to {}",
+                               self.label, model, type(exc).__name__, candidates[position + 1])
+                continue
+            _model_cooldowns.pop((self.api_url, model), None)
+            return {**result, "model": model}
+        raise RuntimeError(f"{self.label} has no model to call")
+
+    async def _chat(self, api_url: str, payload: Dict[str, Any], *, retries: int) -> dict:
         headers = _auth_headers(self.api_key)
-        retries = max(1, settings.LLM_MAX_RETRIES)
         delay = max(0.1, settings.LLM_RETRY_BASE_DELAY_S)
         for attempt in range(retries):
             try:
@@ -310,6 +385,11 @@ class OpenAICompatibleEmbeddingProvider(EmbeddingProvider):
                     self._check_dimensions(vectors)
                     return vectors
             except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in _UNAVAILABLE_STATUS:
+                    raise EmbeddingProviderUnavailableError(
+                        f"{self.label} embedding model '{self.model}' is unavailable: "
+                        f"HTTP {exc.response.status_code}"
+                    ) from exc
                 if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code not in _RETRYABLE_STATUS:
                     raise
                 if attempt == max_retries - 1:

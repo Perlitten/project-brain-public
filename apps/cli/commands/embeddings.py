@@ -134,6 +134,8 @@ def embeddings_backfill(
         typer.echo(f"pgvector synced: {result.pgvector_synced}")
         typer.echo(f"regenerated: {result.regenerated}")
         typer.echo(f"failed: {result.failed}")
+        if result.provider_error:
+            typer.echo(f"stopped, {result.unattempted} not attempted: {result.provider_error}")
         if dry_run:
             typer.echo(f"would regenerate: {result.skipped}")
         typer.echo(

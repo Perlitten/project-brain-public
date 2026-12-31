@@ -1,6 +1,13 @@
 from abc import ABC, abstractmethod
 from typing import List, Optional
 
+
+class EmbeddingProviderUnavailableError(RuntimeError):
+    """The embedding endpoint refuses every request: retired model, missing model,
+    rejected key or exhausted account. Changing the input cannot help, so callers
+    must stop instead of retrying chunk by chunk."""
+
+
 class LLMProvider(ABC):
     """Abstract base class for LLM text generation providers."""
 

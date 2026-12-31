@@ -44,6 +44,10 @@ class SettingsLlm:
 
     LLM_TASK_SYNTHESIS_MODEL: Optional[str] = None
 
+    # Comma-separated chat models of the default provider, tried in order when the
+    # configured model is retired, overloaded or hanging. Never used for embeddings.
+    LLM_FALLBACK_MODELS: Optional[str] = None
+
     # Explicit bounded /ask route; unset preserves the synthesis model.
     LLM_TASK_ASK_MODEL: Optional[str] = None
 
